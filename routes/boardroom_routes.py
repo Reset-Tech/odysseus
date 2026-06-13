@@ -57,6 +57,10 @@ def setup_boardroom_routes() -> APIRouter:
 
         return await _forward_to_boardroom("/boardroom/session", method="POST", body=payload)
 
+    @router.get("/seats")
+    async def boardroom_seats():
+        return await _forward_to_boardroom("/boardroom/seats")
+
     @router.get("/sessions")
     async def list_boardroom_sessions(limit: int = 50, offset: int = 0):
         query = f"?limit={limit}&offset={offset}"

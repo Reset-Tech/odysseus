@@ -19,12 +19,12 @@ from typing import Any, Dict, List
 # The standing board. Each seat gets a distinct lens so the deliberation
 # surfaces genuine trade-offs rather than one homogeneous voice.
 BOARD_SEATS: List[Dict[str, str]] = [
-    {"role": "Chair (Senthora, COO)", "lens": "execution, orchestration, and getting the whole ecosystem to actually run"},
-    {"role": "CEO", "lens": "vision, market positioning, and long-term strategy"},
-    {"role": "CFO", "lens": "cost, runway, ROI, and financial risk"},
-    {"role": "CTO", "lens": "technical feasibility, architecture, and delivery risk"},
-    {"role": "Head of Product", "lens": "user value, scope, and what to build first"},
-    {"role": "Risk & Compliance", "lens": "security, legal, operational and reputational risk"},
+    {"role": "Chair (Senthora, COO)", "icon": "👑", "lens": "execution, orchestration, and getting the whole ecosystem to actually run"},
+    {"role": "CEO", "icon": "🧭", "lens": "vision, market positioning, and long-term strategy"},
+    {"role": "CFO", "icon": "💰", "lens": "cost, runway, ROI, and financial risk"},
+    {"role": "CTO", "icon": "🛠️", "lens": "technical feasibility, architecture, and delivery risk"},
+    {"role": "Head of Product", "icon": "🎯", "lens": "user value, scope, and what to build first"},
+    {"role": "Risk & Compliance", "icon": "🛡️", "lens": "security, legal, operational and reputational risk"},
 ]
 
 

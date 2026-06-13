@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from app import __version__
 from app.db import SessionDB
 from app.llm import BoardroomOrchestrator, LLMClient
+from app.llm.prompt_templates import BOARD_SEATS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("boardroom")
@@ -57,6 +58,12 @@ async def health() -> Dict[str, Any]:
 @app.get("/")
 async def root() -> Dict[str, str]:
     return {"service": "senthora-boardroom", "docs": "/docs", "health": "/health"}
+
+
+@app.get("/boardroom/seats")
+async def seats() -> Dict[str, Any]:
+    """The standing council — single source of truth for the UI roster."""
+    return {"seats": BOARD_SEATS}
 
 
 @app.post("/boardroom/session")
