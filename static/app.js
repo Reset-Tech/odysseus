@@ -879,18 +879,420 @@ function initializeEventListeners() {
   // Tasks tool button
   const toolTasksBtn = el('tool-tasks-btn');
   if (toolTasksBtn) {
-  // Agents buttons (sidebar + rail)
-  const agentsBtns = [el("rail-agents"), el("tool-agents-btn")].filter(Boolean);
-  agentsBtns.forEach(btn => {
-    btn.addEventListener("click", () => {
-    });
-  });
     toolTasksBtn.addEventListener('click', () => {
       if (tasksModule) {
         tasksModule.isTasksOpen() ? tasksModule.closeTasks() : tasksModule.openTasks();
       }
     });
   }
+
+  const _boardroomPanelId = 'boardroom-panel';
+  const _boardroomState = {
+    history: [],
+    selectedSessionId: null,
+    sessionResult: null,
+    loadingHistory: false,
+    convening: false,
+    statusMessage: '',
+  };
+  const _boardroomElements = {};
+  const _defaultTitle = document.title || 'Odysseus';
+
+  const _formatTimestamp = (value) => {
+    if (!value) return 'Unknown time';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  };
+
+  const _safeParseJson = (value) => {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  };
+
+  const _formatJson = (value) => {
+    try {
+      return JSON.stringify(JSON.parse(value), null, 2);
+    } catch {
+      return value;
+    }
+  };
+
+  const _setBoardroomStatus = (message) => {
+    _boardroomState.statusMessage = message;
+    if (_boardroomElements.status) _boardroomElements.status.textContent = message;
+  };
+
+  const _copyTextToClipboard = async (text, successMessage) => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      _setBoardroomStatus(successMessage || 'Copied to clipboard.');
+    } catch (err) {
+      _setBoardroomStatus('Unable to copy to clipboard.');
+    }
+  };
+
+  const _downloadBoardroomSessionJson = (sessionData) => {
+    try {
+      const filename = `boardroom-session-${sessionData.session_id || sessionData.id || 'export'}-${new Date().toISOString().split('T')[0]}.json`;
+      const jsonStr = JSON.stringify(sessionData, null, 2);
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      _setBoardroomStatus(`Downloaded ${filename}`);
+    } catch (err) {
+      _setBoardroomStatus('Unable to download file.');
+    }
+  };
+
+  const _boardroomKeydownHandler = (event) => {
+    if (event.key === 'Escape' && document.getElementById(_boardroomPanelId)) {
+      _closeBoardroom();
+      if (window.location.pathname === '/boardroom') {
+        window.history.back();
+      }
+    }
+  };
+
+  const _renderHistory = () => {
+    if (!_boardroomElements.historyList) return;
+    const history = Array.isArray(_boardroomState.history) ? _boardroomState.history : [];
+    if (!history.length) {
+      _boardroomElements.historyList.innerHTML = '<div style="padding:16px;border-radius:12px;background:var(--surface,#f7f7f7);color:var(--fg,#111);">No recent boardroom sessions found.</div>';
+      return;
+    }
+    _boardroomElements.historyList.innerHTML = history.map((item) => {
+      const id = item.session_id || item.id || '';
+      const title = item.summary || item.idea || id || 'Untitled session';
+      const createdAt = _formatTimestamp(item.created_at || item.timestamp);
+      const activeClass = id === _boardroomState.selectedSessionId ? 'boardroom-history-item-active' : '';
+      return `
+        <button type="button" class="boardroom-history-item ${activeClass}" data-session-id="${id}" style="width:100%;text-align:left;padding:14px;border:none;border-radius:12px;background:var(--surface,#f7f7f7);color:var(--fg,#111);cursor:pointer;"> 
+          <div style="font-weight:600;">${title}</div>
+          <div style="margin-top:6px;font-size:0.88rem;color:var(--muted,#6b7280);">${createdAt}</div>
+        </button>
+      `;
+    }).join('');
+    _boardroomElements.historyList.querySelectorAll('.boardroom-history-item').forEach((btn) => {
+      btn.addEventListener('click', async (event) => {
+        const sessionId = event.currentTarget.getAttribute('data-session-id');
+        if (sessionId) await _loadBoardroomSession(sessionId);
+      });
+    });
+  };
+
+  const _renderSessionResult = () => {
+    if (!_boardroomElements.sessionContent) return;
+    const result = _boardroomState.sessionResult;
+    if (!result) {
+      _boardroomElements.sessionContent.innerHTML = '<div style="padding:18px;border-radius:14px;background:var(--surface,#f7f7f7);color:var(--fg,#111);">Select a session or convene the boardroom to see results here.</div>';
+      return;
+    }
+    const decisionOptions = Array.isArray(result.decision_options) ? result.decision_options : [];
+    const actionPlan = Array.isArray(result.action_plan)
+      ? result.action_plan
+      : typeof result.action_plan === 'string'
+      ? result.action_plan.split(/\n+/).filter(Boolean)
+      : [];
+    const summary = result.summary ? `<div style="margin-bottom:18px;"><h4 style="margin:0 0 10px 0;font-size:1rem;">Summary</h4><p style="margin:0;line-height:1.6;">${result.summary}</p></div>` : '';
+    const decisions = decisionOptions.length > 0 ? `
+      <div style="margin-bottom:18px;">
+        <h4 style="margin:0 0 10px 0;font-size:1rem;">Decision Options</h4>
+        <ul style="margin:0;padding-left:18px;line-height:1.6;">${decisionOptions.map((option, index) => {
+          const title = option.title || option.name || `Option ${index + 1}`;
+          const desc = option.description ? `<div style="margin-top:6px;color:var(--muted,#6b7280);">${option.description}</div>` : '';
+          return `<li style="margin-bottom:12px;"><strong>${title}</strong>${desc}</li>`;
+        }).join('')}</ul>
+      </div>
+    ` : '';
+    const actions = actionPlan.length > 0 ? `
+      <div style="margin-bottom:18px;">
+        <h4 style="margin:0 0 10px 0;font-size:1rem;">Action Plan</h4>
+        <ol style="margin:0;padding-left:18px;line-height:1.6;">${actionPlan.map(item => `<li style="margin-bottom:8px;">${item}</li>`).join('')}</ol>
+      </div>
+    ` : '';
+    const minutes = result.minutes ? `
+      <div style="margin-bottom:18px;">
+        <h4 style="margin:0 0 10px 0;font-size:1rem;">Minutes</h4>
+        <pre style="white-space:pre-wrap;word-break:break-word;margin:0;padding:16px;border-radius:12px;background:var(--bg,#f3f4f6);color:var(--fg,#111);font-size:0.95rem;">${result.minutes}</pre>
+      </div>
+    ` : '';
+    const sessionId = result.session_id || result.id || 'Unknown';
+
+    _boardroomElements.sessionContent.innerHTML = `
+      <div style="display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:18px;flex-wrap:wrap;">
+        <div>
+          <h2 style="margin:0 0 8px 0;font-size:1.2rem;">Boardroom Session</h2>
+          <div style="color:var(--muted,#6b7280);font-size:0.92rem;">${sessionId}</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="boardroom-copy-summary-btn" type="button" title="Copy summary to clipboard" style="padding:9px 12px;border:none;border-radius:10px;background:var(--accent-primary,#2563eb);color:#fff;cursor:pointer;font-size:0.9rem;">Copy</button>
+          <button id="boardroom-copy-json-btn" type="button" title="Copy full session JSON to clipboard" style="padding:9px 12px;border:none;border-radius:10px;background:var(--muted,#6b7280);color:#fff;cursor:pointer;font-size:0.9rem;">JSON</button>
+          <button id="boardroom-download-json-btn" type="button" title="Download session as JSON file" style="padding:9px 12px;border:none;border-radius:10px;background:var(--muted,#9ca3af);color:#fff;cursor:pointer;font-size:0.9rem;">⬇</button>
+        </div>
+      </div>
+      ${summary}
+      ${decisions}
+      ${actions}
+      ${minutes}
+    `;
+
+    const copySummaryBtn = _boardroomElements.sessionContent.querySelector('#boardroom-copy-summary-btn');
+    if (copySummaryBtn && result.summary) {
+      copySummaryBtn.addEventListener('click', async () => {
+        await _copyTextToClipboard(result.summary, 'Summary copied.');
+      });
+    }
+    const copyJsonBtn = _boardroomElements.sessionContent.querySelector('#boardroom-copy-json-btn');
+    if (copyJsonBtn) {
+      copyJsonBtn.addEventListener('click', async () => {
+        await _copyTextToClipboard(JSON.stringify(result, null, 2), 'JSON copied.');
+      });
+    }
+    const downloadJsonBtn = _boardroomElements.sessionContent.querySelector('#boardroom-download-json-btn');
+    if (downloadJsonBtn) {
+      downloadJsonBtn.addEventListener('click', () => {
+        _downloadBoardroomSessionJson(result);
+      });
+    }
+  };
+
+  const _renderBoardroomPanel = () => {
+    const existing = document.getElementById(_boardroomPanelId);
+    if (existing) return existing;
+
+    const panel = document.createElement('div');
+    panel.id = _boardroomPanelId;
+    panel.style.cssText = 'position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.55);padding:16px;';
+
+    const content = document.createElement('div');
+    content.style.cssText = 'width:100%;max-width:1120px;max-height:calc(100% - 32px);overflow:auto;padding:24px 24px 18px 24px;border-radius:20px;background:var(--panel,#fff);color:var(--fg,#111);box-shadow:0 24px 80px rgba(0,0,0,0.25);position:relative;';
+
+    content.innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:22px;">
+        <div>
+          <h1 style="margin:0;font-size:1.7rem;line-height:1.1;">Boardroom</h1>
+          <p style="margin:10px 0 0 0;color:var(--muted,#6b7280);max-width:680px;line-height:1.6;">Convening the boardroom creates a decision session via the Senthora boardroom service. Review past sessions or run a new boardroom from here.</p>
+        </div>
+        <button id="close-boardroom-panel" style="border:none;background:none;color:var(--fg,#111);font-size:22px;cursor:pointer;line-height:1;">✕</button>
+      </div>
+      <div style="display:grid;grid-template-columns:320px 1fr;gap:18px;">
+        <aside style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px;border-radius:16px;background:var(--surface,#f7f7f7);">
+            <div style="font-weight:600;">Recent Sessions</div>
+            <button id="boardroom-refresh-btn" type="button" style="font-size:0.85rem;padding:8px 12px;border:none;border-radius:12px;background:var(--accent-primary,#2563eb);color:#fff;cursor:pointer;">Refresh</button>
+          </div>
+          <div id="boardroom-history-list" style="display:grid;gap:10px;"></div>
+        </aside>
+
+        <main style="display:flex;flex-direction:column;gap:18px;">
+          <section style="padding:18px;border-radius:18px;background:var(--surface,#f7f7f7);">
+            <div style="display:grid;gap:12px;">
+              <div>
+                <label for="boardroom-idea" style="display:block;font-weight:600;margin-bottom:6px;">Proposal / Idea</label>
+                <textarea id="boardroom-idea" style="width:100%;min-height:120px;padding:14px;border-radius:14px;border:1px solid rgba(15,23,42,0.12);background:var(--bg,#fff);color:var(--fg,#111);resize:vertical;" placeholder="Describe the idea, decision, or opportunity you want the boardroom to evaluate."></textarea>
+              </div>
+              <div>
+                <label for="boardroom-context" style="display:block;font-weight:600;margin-bottom:6px;">Boardroom Context (JSON)</label>
+                <textarea id="boardroom-context" style="width:100%;min-height:160px;padding:14px;border-radius:14px;border:1px solid rgba(15,23,42,0.12);background:var(--bg,#fff);color:var(--fg,#111);resize:vertical;" placeholder='{"constraints":"...","budget":"...","timeline":"..."}'></textarea>
+                <div id="boardroom-context-error" style="margin-top:8px;color:#b91c1c;font-size:0.9rem;display:none;">Invalid JSON</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <button id="boardroom-convene-btn" type="button" style="padding:12px 18px;border:none;border-radius:14px;background:var(--accent-primary,#2563eb);color:#fff;font-weight:600;cursor:pointer;">Convene Boardroom</button>
+                <span id="boardroom-status-text" style="color:var(--muted,#6b7280);font-size:0.95rem;min-height:22px;"></span>
+              </div>
+            </div>
+          </section>
+
+          <section id="boardroom-session-content" style="padding:18px;border-radius:18px;background:var(--surface,#f7f7f7);min-height:180px;"></section>
+        </main>
+      </div>
+    `;
+
+    panel.appendChild(content);
+    document.body.appendChild(panel);
+    document.addEventListener('keydown', _boardroomKeydownHandler);
+    _boardroomElements.status = content.querySelector('#boardroom-status-text');
+    _boardroomElements.historyList = content.querySelector('#boardroom-history-list');
+    _boardroomElements.sessionContent = content.querySelector('#boardroom-session-content');
+    _boardroomElements.conveneBtn = content.querySelector('#boardroom-convene-btn');
+    _boardroomElements.refreshBtn = content.querySelector('#boardroom-refresh-btn');
+    _boardroomElements.idea = content.querySelector('#boardroom-idea');
+    _boardroomElements.context = content.querySelector('#boardroom-context');
+    _boardroomElements.contextError = content.querySelector('#boardroom-context-error');
+
+    const closeBtn = content.querySelector('#close-boardroom-panel');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => {
+        _closeBoardroom();
+        if (window.location.pathname === '/boardroom') {
+          window.history.back();
+        }
+      });
+    }
+
+    _boardroomElements.idea.addEventListener('input', () => {
+      // Keep the current idea in sync with state only when typing.
+      _boardroomState.statusMessage = '';
+      _setBoardroomStatus('');
+    });
+
+    _boardroomElements.context.addEventListener('input', () => {
+      const parsed = _safeParseJson(_boardroomElements.context.value);
+      if (parsed === null) {
+        _boardroomElements.contextError.style.display = 'block';
+        _boardroomElements.contextError.textContent = 'Invalid JSON. Fix syntax before convening the board.';
+      } else {
+        _boardroomElements.contextError.style.display = 'none';
+        _boardroomElements.contextError.textContent = '';
+      }
+    });
+
+    _boardroomElements.refreshBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      _fetchBoardroomHistory();
+    });
+
+    _boardroomElements.conveneBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      _conveneBoardroom();
+    });
+
+    _renderSessionResult();
+    return panel;
+  };
+
+  const _updateBoardroomTitle = () => {
+    document.title = window.location.pathname === '/boardroom' ? 'Boardroom — Odysseus' : _defaultTitle;
+  };
+
+  const _closeBoardroom = () => {
+    const panel = document.getElementById(_boardroomPanelId);
+    if (panel) panel.remove();
+    document.removeEventListener('keydown', _boardroomKeydownHandler);
+    _updateBoardroomTitle();
+  };
+
+  const _fetchBoardroomHistory = async () => {
+    _boardroomState.loadingHistory = true;
+    _setBoardroomStatus('Loading recent sessions...');
+    _renderHistory();
+    try {
+      const response = await fetch('/api/boardroom/sessions?limit=20');
+      if (!response.ok) {
+        throw new Error(`Unable to load history: ${response.status}`);
+      }
+      const payload = await response.json();
+      _boardroomState.history = Array.isArray(payload.sessions) ? payload.sessions : (Array.isArray(payload) ? payload : []);
+      _renderHistory();
+      _setBoardroomStatus('Recent boardroom sessions loaded.');
+    } catch (error) {
+      _setBoardroomStatus(error.message || 'Failed to load boardroom history.');
+    } finally {
+      _boardroomState.loadingHistory = false;
+    }
+  };
+
+  const _loadBoardroomSession = async (sessionId) => {
+    _boardroomState.selectedSessionId = sessionId;
+    _renderHistory();
+    _setBoardroomStatus('Loading session...');
+    try {
+      const response = await fetch(`/api/boardroom/sessions/${encodeURIComponent(sessionId)}`);
+      if (!response.ok) {
+        throw new Error(`Unable to load session: ${response.status}`);
+      }
+      const payload = await response.json();
+      _boardroomState.sessionResult = payload;
+      _renderSessionResult();
+      _setBoardroomStatus('Session loaded.');
+    } catch (error) {
+      _setBoardroomStatus(error.message || 'Failed to load session.');
+    }
+  };
+
+  const _conveneBoardroom = async () => {
+    const idea = _boardroomElements.idea?.value.trim();
+    const contextValue = _boardroomElements.context?.value || '';
+    const parsedContext = _safeParseJson(contextValue);
+    if (!idea) {
+      _setBoardroomStatus('Please enter a proposal or idea before convening.');
+      return;
+    }
+    if (!parsedContext) {
+      _setBoardroomStatus('Boardroom context must be valid JSON.');
+      return;
+    }
+
+    _boardroomState.convening = true;
+    _setBoardroomStatus('Convening boardroom session...');
+    _boardroomElements.conveneBtn.disabled = true;
+    try {
+      const response = await fetch('/api/boardroom/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idea, context: parsedContext }),
+      });
+      if (!response.ok) {
+        const bodyText = await response.text();
+        throw new Error(`Boardroom error ${response.status}: ${bodyText}`);
+      }
+      const payload = await response.json();
+      _boardroomState.sessionResult = payload;
+      _boardroomState.selectedSessionId = payload.session_id || payload.id || null;
+      _renderSessionResult();
+      _setBoardroomStatus('Boardroom session convened successfully.');
+      await _fetchBoardroomHistory();
+    } catch (error) {
+      _setBoardroomStatus(error.message || 'Failed to convene boardroom session.');
+      _boardroomState.sessionResult = null;
+      _renderSessionResult();
+    } finally {
+      _boardroomState.convening = false;
+      if (_boardroomElements.conveneBtn) _boardroomElements.conveneBtn.disabled = false;
+    }
+  };
+
+  const _openBoardroom = () => {
+    if (window.location.pathname !== '/boardroom') {
+      window.history.pushState({}, '', '/boardroom');
+    }
+    _closeBoardroom();
+    _renderBoardroomPanel();
+    _updateBoardroomTitle();
+    _fetchBoardroomHistory();
+  };
+
+  const toolBoardroomBtn = el('tool-boardroom-btn');
+  if (toolBoardroomBtn) {
+    toolBoardroomBtn.addEventListener('click', _openBoardroom);
+  }
+
+  window.addEventListener('popstate', () => {
+    if (window.location.pathname !== '/boardroom') {
+      _closeBoardroom();
+    }
+  });
 
   // Calendar tool button
   const toolCalendarBtn = el('tool-calendar-btn');
@@ -1044,6 +1446,7 @@ function initializeEventListeners() {
     '/memory':   () => document.getElementById('tool-memory-btn')?.click(),
     '/gallery':  () => document.getElementById('tool-gallery-btn')?.click(),
     '/tasks':    () => document.getElementById('tool-tasks-btn')?.click(),
+    '/boardroom':() => _openBoardroom(),
     '/library':  () => sessionModule && sessionModule.openLibrary && sessionModule.openLibrary(),
   };
   const _opener = _routeOpen[urlPath];
