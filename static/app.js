@@ -879,18 +879,665 @@ function initializeEventListeners() {
   // Tasks tool button
   const toolTasksBtn = el('tool-tasks-btn');
   if (toolTasksBtn) {
-  // Agents buttons (sidebar + rail)
-  const agentsBtns = [el("rail-agents"), el("tool-agents-btn")].filter(Boolean);
-  agentsBtns.forEach(btn => {
-    btn.addEventListener("click", () => {
-    });
-  });
     toolTasksBtn.addEventListener('click', () => {
       if (tasksModule) {
         tasksModule.isTasksOpen() ? tasksModule.closeTasks() : tasksModule.openTasks();
       }
     });
   }
+
+  const _boardroomPanelId = 'boardroom-panel';
+  const _boardroomState = {
+    history: [],
+    seats: [],
+    selectedSessionId: null,
+    sessionResult: null,
+    loadingHistory: false,
+    convening: false,
+    statusMessage: '',
+  };
+  // Fallback council roster — used if /api/boardroom/seats is unreachable so the
+  // chamber still renders. Kept in sync with the service's BOARD_SEATS.
+  const _boardroomDefaultSeats = [
+    { role: 'Chair (Senthora, COO)', icon: '👑', lens: 'execution, orchestration, and getting the whole ecosystem to actually run' },
+    { role: 'CEO', icon: '🧭', lens: 'vision, market positioning, and long-term strategy' },
+    { role: 'CFO', icon: '💰', lens: 'cost, runway, ROI, and financial risk' },
+    { role: 'CTO', icon: '🛠️', lens: 'technical feasibility, architecture, and delivery risk' },
+    { role: 'Head of Product', icon: '🎯', lens: 'user value, scope, and what to build first' },
+    { role: 'Risk & Compliance', icon: '🛡️', lens: 'security, legal, operational and reputational risk' },
+  ];
+  // The four deliberation phases the orchestrator runs server-side. The panel
+  // animates through them while a convene request is in flight.
+  const _boardroomPhases = [
+    { key: 'framing', label: 'Framing', hint: 'restating the decision' },
+    { key: 'perspectives', label: 'Perspectives', hint: 'seats deliberate' },
+    { key: 'options', label: 'Options', hint: 'paths weighed' },
+    { key: 'synthesis', label: 'Synthesis', hint: 'verdict drafted' },
+  ];
+  let _boardroomPhaseTicker = null;
+
+  const _escapeHtml = (value) => {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  };
+  const _boardroomElements = {};
+  const _defaultTitle = document.title || 'Odysseus';
+
+  const _formatTimestamp = (value) => {
+    if (!value) return 'Unknown time';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  };
+
+  const _safeParseJson = (value) => {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  };
+
+  const _formatJson = (value) => {
+    try {
+      return JSON.stringify(JSON.parse(value), null, 2);
+    } catch {
+      return value;
+    }
+  };
+
+  const _setBoardroomStatus = (message) => {
+    _boardroomState.statusMessage = message;
+    if (_boardroomElements.status) _boardroomElements.status.textContent = message;
+  };
+
+  const _copyTextToClipboard = async (text, successMessage) => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      _setBoardroomStatus(successMessage || 'Copied to clipboard.');
+    } catch (err) {
+      _setBoardroomStatus('Unable to copy to clipboard.');
+    }
+  };
+
+  const _downloadBoardroomSessionJson = (sessionData) => {
+    try {
+      const filename = `boardroom-session-${sessionData.session_id || sessionData.id || 'export'}-${new Date().toISOString().split('T')[0]}.json`;
+      const jsonStr = JSON.stringify(sessionData, null, 2);
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      _setBoardroomStatus(`Downloaded ${filename}`);
+    } catch (err) {
+      _setBoardroomStatus('Unable to download file.');
+    }
+  };
+
+  const _boardroomKeydownHandler = (event) => {
+    if (event.key === 'Escape' && document.getElementById(_boardroomPanelId)) {
+      _closeBoardroom();
+      if (window.location.pathname === '/boardroom') {
+        window.history.back();
+      }
+    }
+  };
+
+  const _renderHistory = () => {
+    if (!_boardroomElements.historyList) return;
+    const history = Array.isArray(_boardroomState.history) ? _boardroomState.history : [];
+    if (!history.length) {
+      _boardroomElements.historyList.innerHTML = '<div class="br-history-empty">No sessions on the record yet. Convene the board to create the first one.</div>';
+      return;
+    }
+    _boardroomElements.historyList.innerHTML = history.map((item) => {
+      const id = item.session_id || item.id || '';
+      const title = item.idea || item.summary || id || 'Untitled session';
+      const createdAt = _formatTimestamp(item.created_at || item.timestamp);
+      const activeClass = id === _boardroomState.selectedSessionId ? 'br-history-item-active' : '';
+      return `
+        <button type="button" class="br-history-item ${activeClass}" data-session-id="${_escapeHtml(id)}">
+          <div class="br-history-title">${_escapeHtml(title)}</div>
+          <div class="br-history-meta">${_escapeHtml(createdAt)}</div>
+        </button>
+      `;
+    }).join('');
+    _boardroomElements.historyList.querySelectorAll('.br-history-item').forEach((btn) => {
+      btn.addEventListener('click', async (event) => {
+        const sessionId = event.currentTarget.getAttribute('data-session-id');
+        if (sessionId) await _loadBoardroomSession(sessionId);
+      });
+    });
+  };
+
+  const _renderSessionResult = () => {
+    if (!_boardroomElements.sessionContent) return;
+    const result = _boardroomState.sessionResult;
+    if (!result) {
+      _boardroomElements.sessionContent.innerHTML = `
+        <div class="br-empty">
+          <div class="br-empty-mark">⚖</div>
+          <div>The chamber is ready. Convene the council, or open a past session,<br>and the verdict will appear here.</div>
+        </div>`;
+      return;
+    }
+    const decisionOptions = Array.isArray(result.decision_options) ? result.decision_options : [];
+    const actionPlan = Array.isArray(result.action_plan)
+      ? result.action_plan
+      : typeof result.action_plan === 'string'
+      ? result.action_plan.split(/\n+/).filter(Boolean)
+      : [];
+    const sessionId = result.session_id || result.id || 'Unknown';
+    const isLive = result.llm_used === true;
+    const sourcePill = `<span class="br-pill ${isLive ? 'br-pill-live' : 'br-pill-offline'}" title="${isLive ? 'Generated by the live LLM council' : 'Deterministic offline synthesis — configure an LLM endpoint for full deliberation'}">${isLive ? '● live deliberation' : '○ offline synthesis'}</span>`;
+
+    const verdict = result.summary ? `
+      <div class="br-verdict">
+        <div class="br-verdict-label">The Board Recommends</div>
+        <p class="br-verdict-text">${_escapeHtml(result.summary)}</p>
+      </div>` : '';
+
+    const decisions = decisionOptions.length > 0 ? `
+      <div class="br-section">
+        <div class="br-section-title">Decision Options</div>
+        <div class="br-options">${decisionOptions.map((option, index) => {
+          const title = _escapeHtml(option.title || option.name || `Option ${index + 1}`);
+          const desc = option.description ? `<div class="br-option-desc">${_escapeHtml(option.description)}</div>` : '';
+          return `<div class="br-option"><div class="br-option-num">${index + 1}</div><div class="br-option-body"><div class="br-option-title">${title}</div>${desc}</div></div>`;
+        }).join('')}</div>
+      </div>` : '';
+
+    const actions = actionPlan.length > 0 ? `
+      <div class="br-section">
+        <div class="br-section-title">Action Plan</div>
+        <ol class="br-actions">${actionPlan.map(item => `<li class="br-action"><span class="br-action-check">▸</span><span>${_escapeHtml(item)}</span></li>`).join('')}</ol>
+      </div>` : '';
+
+    const minutes = result.minutes ? `
+      <div class="br-section">
+        <div class="br-section-title">Minutes</div>
+        <pre class="br-minutes">${_escapeHtml(result.minutes)}</pre>
+      </div>` : '';
+
+    _boardroomElements.sessionContent.innerHTML = `
+      <div class="br-readout-head">
+        <div>
+          <div class="br-readout-title">Boardroom Session ${sourcePill}</div>
+          <div class="br-readout-id">${_escapeHtml(sessionId)}</div>
+        </div>
+        <div class="br-readout-actions">
+          <button id="boardroom-copy-summary-btn" type="button" class="br-btn br-btn-accent" title="Copy summary to clipboard">Copy</button>
+          <button id="boardroom-copy-json-btn" type="button" class="br-btn br-btn-ghost" title="Copy full session JSON">JSON</button>
+          <button id="boardroom-download-json-btn" type="button" class="br-btn br-btn-ghost" title="Download session as JSON">⬇</button>
+        </div>
+      </div>
+      ${verdict}
+      ${decisions}
+      ${actions}
+      ${minutes}
+    `;
+
+    const copySummaryBtn = _boardroomElements.sessionContent.querySelector('#boardroom-copy-summary-btn');
+    if (copySummaryBtn && result.summary) {
+      copySummaryBtn.addEventListener('click', async () => {
+        await _copyTextToClipboard(result.summary, 'Summary copied.');
+      });
+    }
+    const copyJsonBtn = _boardroomElements.sessionContent.querySelector('#boardroom-copy-json-btn');
+    if (copyJsonBtn) {
+      copyJsonBtn.addEventListener('click', async () => {
+        await _copyTextToClipboard(JSON.stringify(result, null, 2), 'JSON copied.');
+      });
+    }
+    const downloadJsonBtn = _boardroomElements.sessionContent.querySelector('#boardroom-download-json-btn');
+    if (downloadJsonBtn) {
+      downloadJsonBtn.addEventListener('click', () => {
+        _downloadBoardroomSessionJson(result);
+      });
+    }
+  };
+
+  // Scoped "council chamber" stylesheet for the Boardroom. Injected once; uses
+  // the app's theme variables with fallbacks, plus a gold seal accent unique to
+  // the boardroom so it reads as its own space.
+  const _injectBoardroomStyles = () => {
+    if (document.getElementById('boardroom-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'boardroom-styles';
+    style.textContent = `
+      #boardroom-panel{position:fixed;inset:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;padding:16px;background:radial-gradient(120% 120% at 50% -10%, rgba(70,48,12,0.38), rgba(0,0,0,0.64) 60%);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);}
+      .br-modal{--br-gold:#d8b24a;--br-gold-soft:rgba(216,178,74,0.16);--br-accent:var(--accent-primary,#2563eb);width:100%;max-width:1180px;max-height:calc(100% - 32px);overflow:auto;position:relative;border-radius:22px;background:var(--panel,#15161a);color:var(--fg,#e8e8ea);border:1px solid rgba(216,178,74,0.22);box-shadow:0 30px 90px rgba(0,0,0,0.55);animation:br-fade .28s ease both;}
+      .br-modal::-webkit-scrollbar{width:10px}.br-modal::-webkit-scrollbar-thumb{background:rgba(216,178,74,0.25);border-radius:8px}
+      .br-head{position:relative;overflow:hidden;padding:26px 26px 22px;background:linear-gradient(135deg, rgba(216,178,74,0.14), rgba(216,178,74,0.02) 45%, transparent);border-bottom:1px solid rgba(216,178,74,0.18);}
+      .br-head::after{content:"";position:absolute;inset:0;background:linear-gradient(110deg, transparent 30%, rgba(216,178,74,0.10) 50%, transparent 70%);background-size:200% 100%;animation:br-sweep 7s linear infinite;pointer-events:none;}
+      .br-head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;position:relative;z-index:1;}
+      .br-titles{display:flex;align-items:flex-start;gap:14px;}
+      .br-seal{width:46px;height:46px;flex:0 0 46px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:24px;background:radial-gradient(circle at 30% 30%, rgba(216,178,74,0.35), rgba(216,178,74,0.08));border:1px solid rgba(216,178,74,0.5);color:var(--br-gold);box-shadow:0 0 18px rgba(216,178,74,0.25);}
+      .br-eyebrow{font-size:0.72rem;letter-spacing:0.3em;text-transform:uppercase;color:var(--br-gold);opacity:0.9;margin-bottom:4px;}
+      .br-title{margin:0;font-size:1.7rem;line-height:1.05;letter-spacing:0.04em;text-transform:uppercase;font-weight:800;}
+      .br-subtitle{margin:8px 0 0;color:var(--muted,#9aa0a6);max-width:700px;line-height:1.55;font-size:0.9rem;}
+      .br-close{border:none;background:rgba(255,255,255,0.05);color:var(--fg,#e8e8ea);font-size:16px;cursor:pointer;line-height:1;width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;transition:background .15s;}
+      .br-close:hover{background:rgba(255,255,255,0.14);}
+      .br-council{display:flex;gap:12px;padding:18px 26px;overflow-x:auto;border-bottom:1px solid rgba(255,255,255,0.06);background:rgba(0,0,0,0.12);}
+      .br-seat{flex:0 0 auto;display:flex;gap:10px;align-items:flex-start;min-width:190px;max-width:230px;padding:12px 14px;border-radius:14px;background:var(--surface,rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,0.07);animation:br-fade .4s ease both;}
+      .br-seat:hover{border-color:rgba(216,178,74,0.4);}
+      .br-seat-icon{width:34px;height:34px;flex:0 0 34px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:18px;background:var(--br-gold-soft);border:1px solid rgba(216,178,74,0.3);}
+      .br-seat-role{font-weight:700;font-size:0.85rem;line-height:1.2;}
+      .br-seat-lens{margin-top:3px;font-size:0.73rem;color:var(--muted,#9aa0a6);line-height:1.35;}
+      .br-body{display:grid;grid-template-columns:300px 1fr;gap:18px;padding:22px 26px 24px;}
+      @media (max-width:860px){.br-body{grid-template-columns:1fr;}}
+      .br-card{padding:16px;border-radius:16px;background:var(--surface,rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,0.06);}
+      .br-aside{display:flex;flex-direction:column;gap:14px;min-width:0;}
+      .br-aside-head{display:flex;justify-content:space-between;align-items:center;gap:12px;}
+      .br-aside-title{font-weight:700;letter-spacing:0.02em;}
+      .br-history{display:grid;gap:10px;max-height:48vh;overflow-y:auto;padding-right:4px;}
+      .br-history::-webkit-scrollbar{width:8px}.br-history::-webkit-scrollbar-thumb{background:rgba(216,178,74,0.25);border-radius:8px}
+      .br-main{display:flex;flex-direction:column;gap:16px;min-width:0;}
+      .br-label{display:block;font-weight:700;margin-bottom:7px;font-size:0.9rem;}
+      .br-textarea{width:100%;box-sizing:border-box;padding:14px;border-radius:14px;border:1px solid rgba(255,255,255,0.12);background:var(--bg,rgba(0,0,0,0.25));color:var(--fg,#e8e8ea);resize:vertical;font-family:inherit;font-size:0.92rem;line-height:1.5;}
+      .br-textarea:focus{outline:none;border-color:var(--br-gold);box-shadow:0 0 0 3px var(--br-gold-soft);}
+      .br-error{margin-top:8px;color:#f0816f;font-size:0.86rem;display:none;}
+      .br-actions-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
+      .br-convene{padding:13px 22px;border:none;border-radius:14px;cursor:pointer;font-weight:800;letter-spacing:0.03em;color:#1a1405;background:linear-gradient(135deg,#e7c25c,var(--br-gold));box-shadow:0 6px 18px rgba(216,178,74,0.3);transition:transform .12s, box-shadow .15s;}
+      .br-convene:hover{transform:translateY(-1px);box-shadow:0 8px 22px rgba(216,178,74,0.42);}
+      .br-convene:disabled{opacity:0.6;cursor:not-allowed;transform:none;}
+      .br-status{color:var(--muted,#9aa0a6);font-size:0.92rem;min-height:20px;}
+      .br-btn{padding:9px 13px;border:none;border-radius:10px;cursor:pointer;font-size:0.86rem;font-weight:600;}
+      .br-btn-accent{background:linear-gradient(135deg,#e7c25c,var(--br-gold));color:#1a1405;}
+      .br-btn-ghost{background:rgba(255,255,255,0.08);color:var(--fg,#e8e8ea);}
+      .br-btn-ghost:hover{background:rgba(255,255,255,0.16);}
+      .br-phases{display:none;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;padding:16px;border-radius:16px;background:rgba(0,0,0,0.2);border:1px solid rgba(216,178,74,0.16);}
+      .br-phase{position:relative;text-align:center;padding:6px 4px;opacity:0.5;transition:opacity .3s;}
+      .br-phase::before{content:"";position:absolute;top:16px;left:-50%;width:100%;height:2px;background:rgba(255,255,255,0.1);z-index:0;}
+      .br-phase:first-child::before{display:none;}
+      .br-phase-dot{position:relative;z-index:1;width:32px;height:32px;margin:0 auto 8px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:0.85rem;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.15);}
+      .br-phase-label{font-size:0.82rem;font-weight:700;}
+      .br-phase-hint{font-size:0.7rem;color:var(--muted,#9aa0a6);margin-top:2px;}
+      .br-phase-active{opacity:1;}
+      .br-phase-active .br-phase-dot{background:var(--br-gold-soft);border-color:var(--br-gold);color:var(--br-gold);animation:br-pulse 1.4s ease-in-out infinite;}
+      .br-phase-done{opacity:1;}
+      .br-phase-done .br-phase-dot{background:linear-gradient(135deg,#e7c25c,var(--br-gold));border-color:var(--br-gold);color:#1a1405;}
+      .br-empty{padding:34px 18px;text-align:center;color:var(--muted,#9aa0a6);line-height:1.6;}
+      .br-empty-mark{font-size:34px;color:var(--br-gold);opacity:0.55;margin-bottom:10px;}
+      .br-deliberating{display:flex;flex-direction:column;align-items:center;gap:14px;padding:30px 18px;color:var(--muted,#9aa0a6);}
+      .br-spinner{width:34px;height:34px;border-radius:50%;border:3px solid rgba(216,178,74,0.2);border-top-color:var(--br-gold);animation:br-spin .8s linear infinite;}
+      .br-readout-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:16px;flex-wrap:wrap;}
+      .br-readout-title{font-size:1.1rem;font-weight:800;display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+      .br-readout-id{color:var(--muted,#9aa0a6);font-size:0.84rem;margin-top:4px;font-family:ui-monospace,monospace;}
+      .br-readout-actions{display:flex;gap:8px;flex-wrap:wrap;}
+      .br-pill{font-size:0.66rem;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;padding:4px 9px;border-radius:999px;}
+      .br-pill-live{background:rgba(72,187,120,0.16);color:#5fd39a;border:1px solid rgba(72,187,120,0.4);}
+      .br-pill-offline{background:rgba(255,255,255,0.07);color:var(--muted,#9aa0a6);border:1px solid rgba(255,255,255,0.14);}
+      .br-verdict{padding:18px 20px;border-radius:16px;margin-bottom:18px;background:linear-gradient(135deg,var(--br-gold-soft),transparent);border:1px solid rgba(216,178,74,0.3);border-left:3px solid var(--br-gold);}
+      .br-verdict-label{font-size:0.7rem;letter-spacing:0.22em;text-transform:uppercase;color:var(--br-gold);margin-bottom:8px;}
+      .br-verdict-text{margin:0;line-height:1.65;font-size:1.02rem;}
+      .br-section{margin-bottom:20px;}
+      .br-section-title{font-size:0.72rem;letter-spacing:0.18em;text-transform:uppercase;color:var(--muted,#9aa0a6);margin-bottom:12px;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:8px;}
+      .br-options{display:grid;gap:10px;}
+      .br-option{display:flex;gap:13px;padding:14px 16px;border-radius:13px;background:var(--surface,rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,0.07);transition:border-color .15s,transform .12s;animation:br-fade .35s ease both;}
+      .br-option:hover{border-color:rgba(216,178,74,0.4);transform:translateX(2px);}
+      .br-option-num{width:26px;height:26px;flex:0 0 26px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:0.85rem;background:var(--br-gold-soft);color:var(--br-gold);border:1px solid rgba(216,178,74,0.3);}
+      .br-option-title{font-weight:700;}
+      .br-option-desc{margin-top:6px;color:var(--muted,#9aa0a6);line-height:1.55;font-size:0.92rem;}
+      .br-actions{list-style:none;margin:0;padding:0;display:grid;gap:9px;}
+      .br-action{display:flex;gap:10px;line-height:1.55;}
+      .br-action-check{color:var(--br-gold);font-weight:800;flex:0 0 auto;}
+      .br-minutes{white-space:pre-wrap;word-break:break-word;margin:0;padding:16px;border-radius:13px;background:var(--bg,rgba(0,0,0,0.25));color:var(--fg,#e8e8ea);font-size:0.9rem;line-height:1.6;font-family:ui-monospace,monospace;border:1px solid rgba(255,255,255,0.07);}
+      .br-history-item{display:block;width:100%;text-align:left;height:auto;white-space:normal;overflow:hidden;font-family:inherit;padding:13px 14px;border:1px solid rgba(255,255,255,0.07);border-radius:12px;background:var(--surface,rgba(255,255,255,0.04));color:var(--fg,#e8e8ea);cursor:pointer;transition:border-color .15s;}
+      .br-history-item:hover{border-color:rgba(216,178,74,0.4);}
+      .br-history-item-active{border-color:var(--br-gold);background:var(--br-gold-soft);}
+      .br-history-title{font-weight:600;font-size:0.88rem;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;}
+      .br-history-meta{margin-top:6px;font-size:0.78rem;color:var(--muted,#9aa0a6);}
+      .br-history-empty{padding:16px;border-radius:12px;background:var(--surface,rgba(255,255,255,0.04));color:var(--muted,#9aa0a6);font-size:0.88rem;line-height:1.5;}
+      @keyframes br-fade{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+      @keyframes br-pulse{0%,100%{box-shadow:0 0 0 0 rgba(216,178,74,0)}50%{box-shadow:0 0 0 7px rgba(216,178,74,0.18)}}
+      @keyframes br-sweep{0%{background-position:200% 0}100%{background-position:-200% 0}}
+      @keyframes br-spin{to{transform:rotate(360deg)}}
+      @media (prefers-reduced-motion: reduce){.br-head::after,.br-phase-active .br-phase-dot,.br-spinner,.br-modal,.br-seat,.br-option{animation:none;}}
+    `;
+    document.head.appendChild(style);
+  };
+
+  const _renderCouncil = () => {
+    const host = _boardroomElements.council;
+    if (!host) return;
+    const seats = (Array.isArray(_boardroomState.seats) && _boardroomState.seats.length)
+      ? _boardroomState.seats : _boardroomDefaultSeats;
+    host.innerHTML = seats.map((seat, i) => `
+      <div class="br-seat" style="animation-delay:${i * 55}ms" title="${_escapeHtml(seat.lens || '')}">
+        <div class="br-seat-icon">${_escapeHtml(seat.icon || '•')}</div>
+        <div>
+          <div class="br-seat-role">${_escapeHtml(seat.role || 'Seat')}</div>
+          <div class="br-seat-lens">${_escapeHtml(seat.lens || '')}</div>
+        </div>
+      </div>`).join('');
+  };
+
+  const _fetchBoardroomSeats = async () => {
+    // Render the fallback roster immediately so the chamber never flashes empty,
+    // then upgrade to the service's source-of-truth list if it answers.
+    if (!_boardroomState.seats.length) {
+      _boardroomState.seats = _boardroomDefaultSeats;
+      _renderCouncil();
+    }
+    try {
+      const response = await fetch('/api/boardroom/seats');
+      if (!response.ok) return;
+      const data = await response.json();
+      if (Array.isArray(data.seats) && data.seats.length) {
+        _boardroomState.seats = data.seats;
+        _renderCouncil();
+      }
+    } catch (_) { /* keep fallback roster */ }
+  };
+
+  const _renderPhases = (activeIndex, done) => {
+    const host = _boardroomElements.phases;
+    if (!host) return;
+    host.innerHTML = _boardroomPhases.map((phase, i) => {
+      const complete = done || i < activeIndex;
+      const state = complete ? 'br-phase-done' : (i === activeIndex ? 'br-phase-active' : '');
+      return `
+        <div class="br-phase ${state}">
+          <div class="br-phase-dot">${complete ? '✓' : (i + 1)}</div>
+          <div class="br-phase-label">${phase.label}</div>
+          <div class="br-phase-hint">${phase.hint}</div>
+        </div>`;
+    }).join('');
+  };
+
+  // Cosmetic: the convene request is a single round-trip, but the service really
+  // does run these four phases — so we animate through them while we wait, which
+  // makes the multi-agent deliberation legible instead of a dead spinner.
+  const _startDeliberation = () => {
+    if (_boardroomElements.phases) _boardroomElements.phases.style.display = 'grid';
+    if (_boardroomElements.sessionContent) {
+      _boardroomElements.sessionContent.innerHTML = '<div class="br-deliberating"><div class="br-spinner"></div><div>The council is deliberating&hellip;</div></div>';
+    }
+    let i = 0;
+    _renderPhases(0, false);
+    clearInterval(_boardroomPhaseTicker);
+    _boardroomPhaseTicker = setInterval(() => {
+      i = (i + 1) % _boardroomPhases.length;
+      _renderPhases(i, false);
+    }, 1400);
+  };
+
+  const _stopDeliberation = (success) => {
+    clearInterval(_boardroomPhaseTicker);
+    _boardroomPhaseTicker = null;
+    if (!_boardroomElements.phases) return;
+    if (success) {
+      _renderPhases(_boardroomPhases.length, true);
+      setTimeout(() => { if (_boardroomElements.phases) _boardroomElements.phases.style.display = 'none'; }, 900);
+    } else {
+      _boardroomElements.phases.style.display = 'none';
+    }
+  };
+
+  const _renderBoardroomPanel = () => {
+    const existing = document.getElementById(_boardroomPanelId);
+    if (existing) return existing;
+    _injectBoardroomStyles();
+
+    const panel = document.createElement('div');
+    panel.id = _boardroomPanelId;
+
+    const content = document.createElement('div');
+    content.className = 'br-modal';
+
+    content.innerHTML = `
+      <div class="br-head">
+        <div class="br-head-row">
+          <div class="br-titles">
+            <div class="br-seal">⚖</div>
+            <div>
+              <div class="br-eyebrow">Senthora · Reset Ecosystem</div>
+              <h1 class="br-title">The Boardroom</h1>
+              <p class="br-subtitle">A council of AI executives convenes to turn a proposal into a verdict, decision options, and an action plan — six seats, four phases of deliberation, one recommendation.</p>
+            </div>
+          </div>
+          <button id="close-boardroom-panel" class="br-close" aria-label="Close boardroom">✕</button>
+        </div>
+      </div>
+
+      <div id="boardroom-council" class="br-council"></div>
+
+      <div class="br-body">
+        <aside class="br-aside">
+          <div class="br-card">
+            <div class="br-aside-head">
+              <div class="br-aside-title">Recent Sessions</div>
+              <button id="boardroom-refresh-btn" type="button" class="br-btn br-btn-ghost">Refresh</button>
+            </div>
+          </div>
+          <div id="boardroom-history-list" class="br-history"></div>
+        </aside>
+
+        <main class="br-main">
+          <section class="br-card">
+            <div style="display:grid;gap:14px;">
+              <div>
+                <label for="boardroom-idea" class="br-label">Proposal / Idea</label>
+                <textarea id="boardroom-idea" class="br-textarea" style="min-height:120px;" placeholder="Put a decision to the board — an initiative, a bet, an opportunity. Be specific about what you want the council to weigh."></textarea>
+              </div>
+              <div>
+                <label for="boardroom-context" class="br-label">Boardroom Context (JSON)</label>
+                <textarea id="boardroom-context" class="br-textarea" style="min-height:150px;font-family:ui-monospace,monospace;" placeholder='{"constraints":"...","budget":"...","timeline":"..."}'></textarea>
+                <div id="boardroom-context-error" class="br-error">Invalid JSON</div>
+              </div>
+              <div class="br-actions-row">
+                <button id="boardroom-convene-btn" type="button" class="br-convene">⚖ Convene the Board</button>
+                <span id="boardroom-status-text" class="br-status"></span>
+              </div>
+            </div>
+          </section>
+
+          <div id="boardroom-phases" class="br-phases"></div>
+
+          <section id="boardroom-session-content" class="br-card" style="min-height:160px;"></section>
+        </main>
+      </div>
+    `;
+
+    panel.appendChild(content);
+    document.body.appendChild(panel);
+    document.addEventListener('keydown', _boardroomKeydownHandler);
+    _boardroomElements.status = content.querySelector('#boardroom-status-text');
+    _boardroomElements.historyList = content.querySelector('#boardroom-history-list');
+    _boardroomElements.sessionContent = content.querySelector('#boardroom-session-content');
+    _boardroomElements.conveneBtn = content.querySelector('#boardroom-convene-btn');
+    _boardroomElements.refreshBtn = content.querySelector('#boardroom-refresh-btn');
+    _boardroomElements.idea = content.querySelector('#boardroom-idea');
+    _boardroomElements.context = content.querySelector('#boardroom-context');
+    _boardroomElements.contextError = content.querySelector('#boardroom-context-error');
+    _boardroomElements.council = content.querySelector('#boardroom-council');
+    _boardroomElements.phases = content.querySelector('#boardroom-phases');
+    _renderCouncil();
+
+    const closeBtn = content.querySelector('#close-boardroom-panel');
+    if (closeBtn) {
+      closeBtn.addEventListener('click', () => {
+        _closeBoardroom();
+        if (window.location.pathname === '/boardroom') {
+          window.history.back();
+        }
+      });
+    }
+
+    _boardroomElements.idea.addEventListener('input', () => {
+      // Keep the current idea in sync with state only when typing.
+      _boardroomState.statusMessage = '';
+      _setBoardroomStatus('');
+    });
+
+    _boardroomElements.context.addEventListener('input', () => {
+      const parsed = _safeParseJson(_boardroomElements.context.value);
+      if (parsed === null) {
+        _boardroomElements.contextError.style.display = 'block';
+        _boardroomElements.contextError.textContent = 'Invalid JSON. Fix syntax before convening the board.';
+      } else {
+        _boardroomElements.contextError.style.display = 'none';
+        _boardroomElements.contextError.textContent = '';
+      }
+    });
+
+    _boardroomElements.refreshBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      _fetchBoardroomHistory();
+    });
+
+    _boardroomElements.conveneBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      _conveneBoardroom();
+    });
+
+    _renderSessionResult();
+    return panel;
+  };
+
+  const _updateBoardroomTitle = () => {
+    document.title = window.location.pathname === '/boardroom' ? 'Boardroom — Odysseus' : _defaultTitle;
+  };
+
+  const _closeBoardroom = () => {
+    const panel = document.getElementById(_boardroomPanelId);
+    if (panel) panel.remove();
+    document.removeEventListener('keydown', _boardroomKeydownHandler);
+    _updateBoardroomTitle();
+  };
+
+  const _fetchBoardroomHistory = async () => {
+    _boardroomState.loadingHistory = true;
+    _setBoardroomStatus('Loading recent sessions...');
+    _renderHistory();
+    try {
+      const response = await fetch('/api/boardroom/sessions?limit=20');
+      if (!response.ok) {
+        throw new Error(`Unable to load history: ${response.status}`);
+      }
+      const payload = await response.json();
+      _boardroomState.history = Array.isArray(payload.sessions) ? payload.sessions : (Array.isArray(payload) ? payload : []);
+      _renderHistory();
+      _setBoardroomStatus('Recent boardroom sessions loaded.');
+    } catch (error) {
+      _setBoardroomStatus(error.message || 'Failed to load boardroom history.');
+    } finally {
+      _boardroomState.loadingHistory = false;
+    }
+  };
+
+  const _loadBoardroomSession = async (sessionId) => {
+    _boardroomState.selectedSessionId = sessionId;
+    _renderHistory();
+    _setBoardroomStatus('Loading session...');
+    try {
+      const response = await fetch(`/api/boardroom/sessions/${encodeURIComponent(sessionId)}`);
+      if (!response.ok) {
+        throw new Error(`Unable to load session: ${response.status}`);
+      }
+      const payload = await response.json();
+      _boardroomState.sessionResult = payload;
+      _renderSessionResult();
+      _setBoardroomStatus('Session loaded.');
+    } catch (error) {
+      _setBoardroomStatus(error.message || 'Failed to load session.');
+    }
+  };
+
+  const _conveneBoardroom = async () => {
+    const idea = _boardroomElements.idea?.value.trim();
+    const contextValue = _boardroomElements.context?.value || '';
+    const parsedContext = _safeParseJson(contextValue);
+    if (!idea) {
+      _setBoardroomStatus('Please enter a proposal or idea before convening.');
+      return;
+    }
+    if (!parsedContext) {
+      _setBoardroomStatus('Boardroom context must be valid JSON.');
+      return;
+    }
+
+    _boardroomState.convening = true;
+    _setBoardroomStatus('The council has been convened — deliberating…');
+    _boardroomElements.conveneBtn.disabled = true;
+    _boardroomElements.conveneBtn.textContent = 'Deliberating…';
+    _startDeliberation();
+    try {
+      const response = await fetch('/api/boardroom/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idea, context: parsedContext }),
+      });
+      if (!response.ok) {
+        const bodyText = await response.text();
+        throw new Error(`Boardroom error ${response.status}: ${bodyText}`);
+      }
+      const payload = await response.json();
+      _boardroomState.sessionResult = payload;
+      _boardroomState.selectedSessionId = payload.session_id || payload.id || null;
+      _stopDeliberation(true);
+      _renderSessionResult();
+      _setBoardroomStatus(payload.llm_used
+        ? 'The board has reached its verdict.'
+        : 'Verdict ready — offline synthesis. Configure an LLM endpoint for full deliberation.');
+      await _fetchBoardroomHistory();
+    } catch (error) {
+      _stopDeliberation(false);
+      _setBoardroomStatus(error.message || 'Failed to convene boardroom session.');
+      _boardroomState.sessionResult = null;
+      _renderSessionResult();
+    } finally {
+      _boardroomState.convening = false;
+      if (_boardroomElements.conveneBtn) {
+        _boardroomElements.conveneBtn.disabled = false;
+        _boardroomElements.conveneBtn.textContent = '⚖ Convene the Board';
+      }
+    }
+  };
+
+  const _openBoardroom = () => {
+    if (window.location.pathname !== '/boardroom') {
+      window.history.pushState({}, '', '/boardroom');
+    }
+    _closeBoardroom();
+    _renderBoardroomPanel();
+    _updateBoardroomTitle();
+    _fetchBoardroomSeats();
+    _fetchBoardroomHistory();
+  };
+
+  const toolBoardroomBtn = el('tool-boardroom-btn');
+  if (toolBoardroomBtn) {
+    toolBoardroomBtn.addEventListener('click', _openBoardroom);
+  }
+
+  window.addEventListener('popstate', () => {
+    if (window.location.pathname !== '/boardroom') {
+      _closeBoardroom();
+    }
+  });
 
   // Calendar tool button
   const toolCalendarBtn = el('tool-calendar-btn');
@@ -1044,6 +1691,7 @@ function initializeEventListeners() {
     '/memory':   () => document.getElementById('tool-memory-btn')?.click(),
     '/gallery':  () => document.getElementById('tool-gallery-btn')?.click(),
     '/tasks':    () => document.getElementById('tool-tasks-btn')?.click(),
+    '/boardroom':() => _openBoardroom(),
     '/library':  () => sessionModule && sessionModule.openLibrary && sessionModule.openLibrary(),
   };
   const _opener = _routeOpen[urlPath];

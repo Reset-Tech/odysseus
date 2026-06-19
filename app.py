@@ -592,6 +592,10 @@ app.include_router(setup_history_routes(session_manager))
 from routes.search_routes import setup_search_routes
 app.include_router(setup_search_routes(config))
 
+# Boardroom integration
+from routes.boardroom_routes import setup_boardroom_routes
+app.include_router(setup_boardroom_routes())
+
 # Presets
 from routes.preset_routes import setup_preset_routes
 app.include_router(setup_preset_routes(preset_manager))
@@ -813,6 +817,10 @@ async def serve_tasks(request: Request):
 
 @app.get("/library")
 async def serve_library(request: Request):
+    return await serve_index(request)
+
+@app.get("/boardroom")
+async def serve_boardroom(request: Request):
     return await serve_index(request)
 
 @app.get("/backgrounds")

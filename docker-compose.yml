@@ -31,6 +31,8 @@ services:
       - SEARXNG_INSTANCE=http://searxng:8080
       - CHROMADB_HOST=chromadb
       - CHROMADB_PORT=8000
+      # Boardroom microservice, reachable by compose service name.
+      - SENTHORA_BOARDROOM_URL=${SENTHORA_BOARDROOM_URL:-http://senthora-boardroom:8000}
       - DATABASE_URL=${DATABASE_URL:-sqlite:///./data/app.db}
       - AUTH_ENABLED=${AUTH_ENABLED:-true}
       - LOCALHOST_BYPASS=${LOCALHOST_BYPASS:-false}
@@ -68,6 +70,43 @@ services:
         condition: service_healthy
       chromadb:
         condition: service_started
+    restart: unless-stopped
+
+  # Senthora Boardroom — multi-agent decision service. Odysseus proxies
+  # /api/boardroom/* here (routes/boardroom_routes.py). Other services on this
+  # compose network reach it as http://senthora-boardroom:8000.
+  senthora-boardroom:
+    build: ./senthora-boardroom
+    ports:
+      # Container listens on 8000 (where the service name resolves). Also
+      # published to the host on a non-conflicting, loopback-only port for
+      # debugging / direct curl.
+      - "${BOARDROOM_BIND:-127.0.0.1}:8001:8000"
+    environment:
+      # Provider: "openai" | "anthropic". Unset = auto-detect from base_url/model
+      # (Claude/Fable model ids or an anthropic base_url select Anthropic).
+      - BOARDROOM_LLM_PROVIDER=${BOARDROOM_LLM_PROVIDER:-}
+      # LLM endpoint the orchestrator calls. Leave unset to use the deterministic
+      # offline synthesis. Examples:
+      #   openai-compat: http://host.docker.internal:1234/v1 (LM Studio),
+      #                  http://host.docker.internal:11434/v1 (Ollama),
+      #                  https://api.openai.com/v1
+      #   anthropic:     defaults to https://api.anthropic.com (no base_url needed)
+      - BOARDROOM_LLM_BASE_URL=${BOARDROOM_LLM_BASE_URL:-}
+      - BOARDROOM_LLM_API_KEY=${BOARDROOM_LLM_API_KEY:-}
+      # Key fallbacks used when BOARDROOM_LLM_API_KEY is blank (per provider).
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      # Model id. Unset = per-provider default (gpt-3.5-turbo / claude-opus-4-8).
+      - BOARDROOM_LLM_MODEL=${BOARDROOM_LLM_MODEL:-}
+      - BOARDROOM_DB_PATH=/app/data/boardroom.db
+    volumes:
+      - ./data/boardroom:/app/data
+    extra_hosts:
+      # Lets the orchestrator reach host LLM servers (LM Studio / Ollama).
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - odysseus
     restart: unless-stopped
 
   chromadb:

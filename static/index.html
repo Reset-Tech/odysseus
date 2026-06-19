@@ -133,6 +133,10 @@
         '/tasks':
           "<rect x='4' y='4' width='24' height='24' rx='3' fill='none' stroke='" + ac + "' stroke-width='2.5'/>" +
           "<path d='M9 16 L14 21 L23 11' fill='none' stroke='" + ac + "' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/>",
+        '/boardroom':
+          "<line x1='6' y1='8' x2='26' y2='8' stroke='" + ac + "' stroke-width='2.5' stroke-linecap='round'/>" +
+          "<line x1='6' y1='16' x2='26' y2='16' stroke='" + ac + "' stroke-width='2.5' stroke-linecap='round'/>" +
+          "<line x1='6' y1='24' x2='26' y2='24' stroke='" + ac + "' stroke-width='2.5' stroke-linecap='round'/>",
         '/library':
           "<rect x='5' y='5' width='5' height='22' rx='1' fill='none' stroke='" + ac + "' stroke-width='2.5'/>" +
           "<rect x='13' y='5' width='5' height='22' rx='1' fill='none' stroke='" + ac + "' stroke-width='2.5'/>" +
@@ -157,6 +161,7 @@
         '/memory': 'Memory — Odysseus',
         '/gallery': 'Gallery — Odysseus',
         '/tasks': 'Tasks — Odysseus',
+        '/boardroom': 'Boardroom — Odysseus',
         '/library': 'Library — Odysseus',
       };
       if (titles[path]) document.title = titles[path];
@@ -901,6 +906,16 @@
           </svg>
           <span class="grow">Tasks</span>
           <span id="assistant-notif-dot" class="sidebar-notif-dot" style="display:none"></span>
+        </div>
+        <div class="list-item" id="tool-boardroom-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+            style="flex-shrink:0;opacity:0.5;">
+            <path d="M4 6h16"/>
+            <path d="M4 12h16"/>
+            <path d="M4 18h16"/>
+          </svg>
+          <span class="grow">Boardroom</span>
         </div>
 
         <div class="list-item" id="tool-theme-btn">
